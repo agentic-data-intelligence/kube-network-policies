@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -324,6 +325,10 @@ table inet kube-network-policies {
 		ip6 saddr @podips-v6 queue flags bypass to 102
 		ip6 daddr @podips-v6 queue flags bypass to 102
 	}
+
+	chain ct-labels {
+		ct label set 28
+	}
 }
 `,
 		},
@@ -370,6 +375,10 @@ table inet kube-network-policies {
 		udp dport != 53 accept
 		queue to 102
 	}
+
+	chain ct-labels {
+		ct label set 28
+	}
 }
 `,
 		},
@@ -411,6 +420,10 @@ table inet kube-network-policies {
 		type filter hook input priority srcnat + 1; policy accept;
 		iifname "lo" accept
 		ct state new queue to 102
+	}
+
+	chain ct-labels {
+		ct label set 28
 	}
 }
 `,
@@ -759,8 +772,8 @@ func testNetworkPolicies_Resync(t *testing.T) {
 
 	sync()
 	before := chainHandles(t, config.NFTableName)
-	if len(before) != 4 {
-		t.Fatalf("expected the table and the postrouting, input and prerouting chains, got %v", before)
+	if len(before) != 5 {
+		t.Fatalf("expected the table and the postrouting, input, prerouting and ct-labels chains, got %v", before)
 	}
 
 	steps := []struct {
@@ -1393,6 +1406,178 @@ func testController_ExistingConnections(t *testing.T) {
 	}
 	if last := evaluations[len(evaluations)-1]; !last.established {
 		t.Errorf("the reply of clientPost after the label was cleared was evaluated with Established=false, want true")
+	}
+}
+
+// gatedEvaluator is a mockPolicyEvaluator whose readiness can be changed while
+// the controller runs.
+type gatedEvaluator struct {
+	*mockPolicyEvaluator
+	ready        atomic.Bool
+	readyQueried atomic.Bool
+}
+
+func (g *gatedEvaluator) Ready() bool {
+	g.readyQueried.Store(true)
+	return g.ready.Load()
+}
+
+// TestController_ConnectionOpenedBeforeReady opens a connection while the
+// controller waits for the policy engine to become ready and checks that,
+// once the rules are loaded, it is labelled on its first queued packet and
+// its next packets skip the queue.
+// Regression test for https://github.com/kubernetes-sigs/kube-network-policies/issues/447
+func TestController_ConnectionOpenedBeforeReady(t *testing.T) {
+	if !unpriviledUserns() {
+		t.Skip("Test requires unprivileged user namespaces")
+	}
+	execInUserns(t, testController_ConnectionOpenedBeforeReady, syscall.CLONE_NEWNET)
+}
+
+func testController_ConnectionOpenedBeforeReady(t *testing.T) {
+	if out, err := exec.Command("ip", "link", "set", "lo", "up").CombinedOutput(); err != nil {
+		t.Fatalf("failed to bring lo up: %v: %s", err, out)
+	}
+	// Conntrack is active in the netns before the agent starts, as on a node
+	// where kube-proxy or the CNI already use it (without ct labels).
+	if out, err := exec.Command("nft", "add table inet pre_existing; add chain inet pre_existing c { type filter hook output priority 0; ct state new counter; }").CombinedOutput(); err != nil {
+		t.Fatalf("failed to enable conntrack in netns: %v: %s", err, out)
+	}
+
+	const (
+		probePort   = 54321
+		allowedPort = 12345
+	)
+	var evaluations atomic.Int32
+	evaluator := &gatedEvaluator{mockPolicyEvaluator: &mockPolicyEvaluator{
+		name:      "test-policy-evaluator",
+		divertAll: true,
+		evaluateEgress: func(_ context.Context, p *network.Packet, _, _ *api.PodInfo) (api.Verdict, error) {
+			if p.DstPort == allowedPort {
+				evaluations.Add(1)
+				return api.VerdictAccept, nil
+			}
+			return api.VerdictDeny, nil
+		},
+	}}
+	config := Config{
+		QueueID:         203,
+		FailOpen:        false,
+		NFTableName:     "test-before-ready",
+		skipSkuidBypass: true,
+	}
+	if err := config.Defaults(); err != nil {
+		t.Fatalf("Defaults() error = %v", err)
+	}
+	controller := newTestController(config, []api.PolicyEvaluator{evaluator})
+	go func() {
+		_ = controller.Run(t.Context())
+	}()
+
+	// The controller waits for the policy engine, its rules are not loaded.
+	for deadline := time.Now().Add(5 * time.Second); !evaluator.readyQueried.Load(); {
+		if time.Now().After(deadline) {
+			t.Fatal("the controller did not wait for the policy engine")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if out, err := exec.Command("nft", "list", "chain", "inet", config.NFTableName, "postrouting").CombinedOutput(); err == nil {
+		t.Fatalf("the rules are loaded before the policy engine is ready:\n%s", out)
+	}
+
+	// An echo server, so the data flows in both directions of the connection.
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", allowedPort))
+	if err != nil {
+		t.Fatalf("failed to listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.Copy(c, c)
+	}()
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("failed to dial: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	evaluator.ready.Store(true)
+	waitForController(t, fmt.Sprintf("127.0.0.1:%d", probePort))
+
+	buf := make([]byte, 64)
+	for i := range 5 {
+		want := fmt.Sprintf("message-%d", i)
+		if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write([]byte(want)); err != nil {
+			t.Fatalf("write %q failed: %v", want, err)
+		}
+		n, err := io.ReadAtLeast(conn, buf, len(want))
+		if err != nil || string(buf[:n]) != want {
+			t.Fatalf("echo = %q, %v; want %q", string(buf[:n]), err, want)
+		}
+	}
+
+	// Only the first packet after the rules were loaded is queued, it sets
+	// the label and the established rule accepts the rest.
+	if got := evaluations.Load(); got != 1 {
+		t.Errorf("packets of the connection evaluated = %d, want 1: the connection was not labelled", got)
+	}
+}
+
+// TestController_NotReadyExitCleansTable checks that a fail-closed controller
+// that exits before the policy engine is ready does not leave the table it
+// created for the conntrack labels.
+func TestController_NotReadyExitCleansTable(t *testing.T) {
+	if !unpriviledUserns() {
+		t.Skip("Test requires unprivileged user namespaces")
+	}
+	execInUserns(t, testController_NotReadyExitCleansTable, syscall.CLONE_NEWNET)
+}
+
+func testController_NotReadyExitCleansTable(t *testing.T) {
+	evaluator := &gatedEvaluator{mockPolicyEvaluator: &mockPolicyEvaluator{name: "test-policy-evaluator", divertAll: true}}
+	config := Config{
+		QueueID:     204,
+		FailOpen:    false,
+		NFTableName: "test-not-ready",
+	}
+	if err := config.Defaults(); err != nil {
+		t.Fatalf("Defaults() error = %v", err)
+	}
+	controller := newTestController(config, []api.PolicyEvaluator{evaluator})
+	ctx, cancel := context.WithCancel(t.Context())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- controller.Run(ctx)
+	}()
+
+	for deadline := time.Now().Add(5 * time.Second); !evaluator.readyQueried.Load(); {
+		if time.Now().After(deadline) {
+			t.Fatal("the controller did not wait for the policy engine")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if out, err := exec.Command("nft", "list", "chain", "inet", config.NFTableName, ctLabelsChain).CombinedOutput(); err != nil {
+		t.Fatalf("the ct-labels chain is not loaded while the controller waits for the policy engine: %v: %s", err, out)
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("Run() returned no error before the policy engine was ready")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run() did not return")
+	}
+	if out, err := exec.Command("nft", "list", "table", "inet", config.NFTableName).CombinedOutput(); err == nil {
+		t.Fatalf("the table is left after a fail-closed exit:\n%s", out)
 	}
 }
 

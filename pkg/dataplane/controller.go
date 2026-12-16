@@ -47,6 +47,8 @@ const (
 	syncKey        = "dummy-key" // use the same key to sync to aggregate the events
 	podV4IPsSet    = "podips-v4"
 	podV6IPsSet    = "podips-v6"
+	// ctLabelsChain is a regular chain no hook jumps to, see addCTLabelsChain.
+	ctLabelsChain = "ct-labels"
 )
 
 // chainPolicyAccept is declared on every base chain so a sync over a chain left
@@ -182,6 +184,13 @@ func (c *Controller) Run(ctx context.Context) error {
 	logger.Info("Starting controller", "name", controllerName)
 	defer logger.Info("Shutting down controller", "name", controllerName)
 
+	// Connections opened while the policy engine is not ready yet must get the
+	// conntrack labels extension, or they can never be labelled.
+	// Ref: https://github.com/kubernetes-sigs/kube-network-policies/issues/447
+	if err := c.enableCTLabels(ctx); err != nil {
+		logger.Error(err, "could not enable the conntrack labels before the policy engine is ready")
+	}
+
 	// Wait for the policy engine to be ready
 	// Wait for the policy engine and all its evaluators to become ready.
 	logger.Info("Waiting for the policy engine to become ready...")
@@ -189,6 +198,8 @@ func (c *Controller) Run(ctx context.Context) error {
 		return c.policyEngine.Ready(), nil
 	})
 	if err != nil {
+		// The table holds the ct-labels chain already.
+		c.Shutdown(context.Background())
 		return fmt.Errorf("policy engine never became ready: %w", err)
 	}
 	logger.Info("Policy engine is ready.")
@@ -500,6 +511,51 @@ func (c *Controller) firewallEnforcer(ctx context.Context) error {
 	}
 
 	return errors.Join(errorList...)
+}
+
+// enableCTLabels loads the ct-labels chain, and only that chain, so the rules
+// a running agent left in the table stay as they are until the first sync.
+func (c *Controller) enableCTLabels(ctx context.Context) error {
+	nft, err := nftables.New()
+	if err != nil {
+		return fmt.Errorf("can not start nftables:%v", err)
+	}
+	table := nft.AddTable(&nftables.Table{
+		Name:   c.config.NFTableName,
+		Family: nftables.TableFamilyINet,
+	})
+	c.addCTLabelsChain(nft, table)
+	if err := nft.Flush(); err != nil {
+		return err
+	}
+	klog.FromContext(ctx).V(2).Info("Conntrack labels enabled", "table", c.config.NFTableName, "chain", ctLabelsChain)
+	return nil
+}
+
+// addCTLabelsChain adds a regular chain with a "ct label set" rule. No hook
+// jumps to it, so the rule never runs, but while it is loaded the kernel adds
+// the conntrack labels extension to every new connection of the network
+// namespace. The extension can only be added when a connection is created:
+// without it the label sent with the verdict is dropped (ENOSPC, the kernel
+// does not report it) and every packet of the connection is queued for as
+// long as it lives. Loading the chain before the policy engine is ready
+// covers the connections opened while the agent waits for it.
+// Ref: https://github.com/kubernetes-sigs/kube-network-policies/issues/447
+func (c *Controller) addCTLabelsChain(nft *nftables.Conn, table *nftables.Table) {
+	chain := nft.AddChain(&nftables.Chain{
+		Name:  ctLabelsChain,
+		Table: table,
+	})
+	nft.FlushChain(chain)
+	// ct label set X
+	nft.AddRule(&nftables.Rule{
+		Table: table,
+		Chain: chain,
+		Exprs: []expr.Any{
+			&expr.Immediate{Register: 0x1, Data: generateLabelMask(c.config.CTLabelAccept)},
+			&expr.Ct{Register: 0x1, SourceRegister: true, Key: expr.CtKeyLABELS},
+		},
+	})
 }
 
 // syncNFTablesRules adds the necessary rules to process the first connection packets in userspace
@@ -877,9 +933,9 @@ func (c *Controller) writeNFTablesRules(ctx context.Context, allPodIPs []netip.A
 		})
 	}
 
-	// There has to be a "fake" entry to set labels in order to enable the ct label extension mechanism,
-	// This entry will only match if the queue is bypassed and the packet is accepted in that case.
-	// The entry is needed because otherwise netlink operations to set the conntrack labels will fail with ENOSPC
+	// The ct-labels chain enables the ct label extension mechanism, this entry sets the label
+	// on the packets that no rule above accepted or queued.
+	// Without the extension netlink operations to set the conntrack labels fail with ENOSPC
 	// see https://patchwork.ozlabs.org/project/netfilter-devel/patch/20251020200805.298670-1-aojea@google.com/
 	nft.AddRule(&nftables.Rule{
 		Table: table,
@@ -977,6 +1033,8 @@ func (c *Controller) writeNFTablesRules(ctx context.Context, allPodIPs []netip.A
 			nft.DelSet(set)
 		}
 	}
+
+	c.addCTLabelsChain(nft, table)
 
 	if err := nft.Flush(); err != nil {
 		logger.Info("syncing nftables rules", "error", err)
